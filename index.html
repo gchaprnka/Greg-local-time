@@ -120,6 +120,17 @@
   }
   #panel button:hover{ background: var(--glow); }
   #status{ margin-top:0.5rem; font-size:0.68rem; color:var(--slate); line-height:1.4; }
+  #placeResults{ margin-top:0.35rem; display:flex; flex-direction:column; gap:0.25rem; }
+  #panel button.result{
+    margin-top:0; text-align:left; font-weight:400; font-size:0.7rem; line-height:1.3;
+    background: rgba(251,244,232,0.08); color: var(--paper); border:1px solid rgba(251,244,232,0.2);
+  }
+  #panel button.result:hover{ background: rgba(251,244,232,0.2); }
+  #panel button.result small{ display:block; color:var(--slate); }
+  #panel details{ margin-top:0.7rem; }
+  #panel summary{ cursor:pointer; color:var(--slate); }
+  #panel .credit{ margin-top:0.6rem; font-size:0.62rem; color:var(--slate); }
+  #panel .credit a{ color:inherit; }
 
   #mapLink{
     display:none; margin-top:0.2rem;
@@ -146,19 +157,27 @@
   <button id="gearBtn" title="Settings">⚙</button>
   <div id="panel">
     <h3>Location &amp; settings</h3>
-    <label>Latitude</label>
-    <input id="lat" type="number" step="0.01" value="39.29">
-    <label>Longitude (west negative)</label>
-    <input id="lon" type="number" step="0.01" value="-76.61">
-    <label>Sunset target</label>
-    <input id="target" type="time" value="20:00">
+    <label for="placeQuery">Place</label>
+    <form id="placeForm" autocomplete="off">
+      <input id="placeQuery" type="search" placeholder="City or place name" maxlength="80">
+      <button type="submit" id="placeSearch">Search</button>
+    </form>
+    <div id="placeResults"></div>
+    <details id="coordsBox">
+      <summary>Enter coordinates instead</summary>
+      <label>Latitude</label>
+      <input id="lat" type="number" step="0.01" value="39.29">
+      <label>Longitude (west negative)</label>
+      <input id="lon" type="number" step="0.01" value="-76.61">
+    </details>
     <label>Clock format</label>
     <select id="clockFormat">
       <option value="12" selected>12-hour</option>
       <option value="24">24-hour</option>
     </select>
     <button id="useLocation">Use my GPS location</button>
-    <div id="status">Trying GPS automatically. Denied or unavailable falls back to the values above.</div>
+    <div id="status">Trying GPS automatically. If that's denied or unavailable, search for a place above.</div>
+    <div class="credit">Place search by <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a></div>
   </div>
 
   <div id="wrap">
@@ -179,7 +198,7 @@
     <a href="https://apps.apple.com/us/app/greg-local-time/id6832857471?itscg=30200&amp;itsct=apps_box_badge&amp;mttnsubad=6832857471" target="_blank" rel="noopener"><img src="/badges/app-store-badge-black.svg" alt="Download on the App Store" width="120" height="40"></a>
     <!-- Google Play badge goes here once the Android app is public -->
   </div>
-  sunset, pinned to the clock — an experiment in hyper-local time · <a href="/privacy.html" style="color:inherit">privacy</a> · <a href="https://ko-fi.com/greglocaltime" style="color:inherit" target="_blank" rel="noopener">tip jar</a></footer>
+  sunset, pinned to the clock — an experiment in hyper-local time · <a href="/map.html" style="color:inherit">map</a> · <a href="/privacy.html" style="color:inherit">privacy</a> · <a href="https://ko-fi.com/greglocaltime" style="color:inherit" target="_blank" rel="noopener">tip jar</a></footer>
 
 <script>
 /* ---------- Ported solar / GLT core ---------- */
@@ -265,7 +284,7 @@ async function logVisit(lat, lon, city){
 /* ---------- App state ---------- */
 let state = {
   lat: 39.29, lon: -76.61,
-  targetMinutes: 20*60,
+  targetMinutes: 20*60, // sunset is pinned to 8:00 PM (no longer adjustable)
   offsetMinutes: null,
   offsetCachedForDay: null,
   locSource: 'default', // 'default' | 'gps' | 'manual'
@@ -404,7 +423,7 @@ const gearBtn = document.getElementById('gearBtn');
 const panel = document.getElementById('panel');
 gearBtn.addEventListener('click', ()=> panel.classList.toggle('open'));
 document.addEventListener('click', (e)=>{
-  if(panel.classList.contains('open') && !panel.contains(e.target) && e.target!==gearBtn){
+  if(panel.classList.contains('open') && e.target.isConnected && !panel.contains(e.target) && e.target!==gearBtn){
     panel.classList.remove('open');
   }
 });
@@ -419,11 +438,60 @@ document.getElementById('lat').addEventListener('change', e=>{
 document.getElementById('lon').addEventListener('change', e=>{
   state.lon=parseFloat(e.target.value); onManualLocationEdit();
 });
-document.getElementById('target').addEventListener('change', e=>{
-  const [h,m] = e.target.value.split(':').map(Number);
-  state.targetMinutes = h*60+m;
+/* ---------- Place search (Open-Meteo geocoding: free, no key, only the typed text is sent) ---------- */
+async function searchPlaces(query){
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=5&language=en&format=json`;
+  const resp = await fetch(url);
+  if(!resp.ok) throw new Error('HTTP ' + resp.status);
+  const data = await resp.json();
+  return (data.results || [])
+    .filter(r => Number.isFinite(r.latitude) && Number.isFinite(r.longitude))
+    .map(r => {
+      const region = (r.admin1 && r.admin1 !== r.name) ? r.admin1 : '';
+      return {
+        label: region ? `${r.name}, ${region}` : (r.country ? `${r.name}, ${r.country}` : r.name),
+        country: r.country || '',
+        lat: r.latitude, lon: r.longitude,
+      };
+    });
+}
+
+function choosePlace(p){
+  state.lat = p.lat; state.lon = p.lon;
+  state.locSource = 'manual'; state.locName = p.label;
   state.offsetCachedForDay = null;
+  document.getElementById('lat').value = p.lat.toFixed(2);
+  document.getElementById('lon').value = p.lon.toFixed(2);
+  document.getElementById('placeResults').textContent = '';
+  document.getElementById('status').textContent = `Using ${p.label}`;
+}
+
+document.getElementById('placeForm').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const q = document.getElementById('placeQuery').value.trim();
+  const status = document.getElementById('status');
+  const box = document.getElementById('placeResults');
+  box.textContent = '';
+  if(q.length < 2){ status.textContent = 'Type at least two letters.'; return; }
+  status.textContent = 'Searching…';
+  try{
+    const places = await searchPlaces(q);
+    if(places.length === 0){ status.textContent = `No places found for “${q}”.`; return; }
+    if(places.length === 1){ choosePlace(places[0]); return; }
+    status.textContent = 'Pick one:';
+    places.forEach(p=>{
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'result';
+      b.textContent = p.label;
+      if(p.country){ const sm = document.createElement('small'); sm.textContent = p.country; b.appendChild(sm); }
+      b.addEventListener('click', ()=> choosePlace(p));
+      box.appendChild(b);
+    });
+  }catch(err){
+    status.textContent = 'Place search unavailable. Check your connection, or enter coordinates instead.';
+  }
 });
+
 document.getElementById('clockFormat').addEventListener('change', e=>{
   state.use12h = e.target.value === '12';
 });
