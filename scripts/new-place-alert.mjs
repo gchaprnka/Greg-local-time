@@ -5,6 +5,9 @@
 // (50,000 reads/day) and made the site and apps get "429 Quota exceeded". v2 reads only NEW visits
 // (a query on `ts`) and keeps the distinct earlier locations in .state/state.json, so a quiet run costs ~1 read.
 //
+// It also publishes map-data.json (one entry per distinct place, with a visit count) so the map page and apps
+// can read ONE static file instead of querying Firestore, no matter how many people open the map.
+//
 // Usage:
 //   NTFY_TOPIC=... node scripts/new-place-alert.mjs
 //   node scripts/new-place-alert.mjs --file visits.json [--dry]     (local test against a saved list of visits)
@@ -17,6 +20,7 @@ const THRESHOLD_MILES = 50;
 const OVERLAP_MS = 15 * 60 * 1000; // re-look a little way back in case a client's clock put a visit slightly out of order
 const PAGE = 200;
 const STATE_FILE = process.env.STATE_FILE || '.state/state.json';
+const MAP_FILE = process.env.MAP_FILE || 'map-data.json';
 const LEGACY_FILE = process.env.LEGACY_STATE_FILE || '.state/last-visit.txt'; // v1 state, read once to migrate
 const MAP_URL = 'https://greglocaltime.com/map.html';
 const BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
@@ -94,9 +98,14 @@ async function loadSince(sinceMs) {
 }
 
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
-function writeState(state) {
-  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state) + '\n');
+function writeIfChanged(file, obj) {
+  const text = JSON.stringify(obj) + '\n';
+  let old = null;
+  try { old = fs.readFileSync(file, 'utf8'); } catch { /* none */ }
+  if (old === text) return false;
+  fs.mkdirSync(path.dirname(file) || '.', { recursive: true });
+  fs.writeFileSync(file, text);
+  return true;
 }
 
 async function notify(v, nearestMiles) {
@@ -115,53 +124,86 @@ async function notify(v, nearestMiles) {
   console.log(`notified: ${body}`);
 }
 
-// Checks one visit against the distinct earlier places, alerts if it is a new place, then remembers it.
-async function process_(v, points, keys) {
+// places: Map of "lat,lon" -> { lat, lon, city, n }  (n = number of check-ins there)
+function addVisit(places, v) {
+  const k = `${v.lat},${v.lon}`;
+  let p = places.get(k);
+  if (!p) { p = { lat: v.lat, lon: v.lon, city: '', n: 0 }; places.set(k, p); }
+  p.n++;
+  if (v.city) p.city = v.city;
+}
+
+// Alerts if this visit is a new place (more than THRESHOLD_MILES from every earlier place), then records it.
+async function check(v, places) {
   let nearest = null;
-  for (const p of points) {
-    const d = haversineMiles([v.lat, v.lon], p);
+  for (const p of places.values()) {
+    const d = haversineMiles([v.lat, v.lon], [p.lat, p.lon]);
     if (nearest === null || d < nearest) nearest = d;
   }
   let sent = 0;
   if (nearest === null || nearest > THRESHOLD_MILES) { await notify(v, nearest); sent = 1; }
-  const key = `${v.lat},${v.lon}`;
-  if (!keys.has(key)) { keys.add(key); points.push([v.lat, v.lon]); }
+  addVisit(places, v);
   return sent;
+}
+
+function toState(places, lastMs, recent) {
+  return { v: 2, lastTs: new Date(lastMs).toISOString(), places: [...places.values()].map((p) => [p.lat, p.lon, p.city, p.n]), recent };
+}
+function fromState(state) {
+  const places = new Map();
+  for (const [lat, lon, city, n] of state.places) places.set(`${lat},${lon}`, { lat, lon, city, n });
+  return places;
+}
+function toMapDoc(state) {
+  const places = state.places.map(([lat, lon, city, n]) => ({ lat, lon, city, n }));
+  return { updated: state.lastTs, total: places.reduce((t, p) => t + p.n, 0), places };
+}
+function save(state) {
+  const a = writeIfChanged(STATE_FILE, state);
+  const b = writeIfChanged(MAP_FILE, toMapDoc(state));
+  return a || b;
+}
+
+// Reads the whole collection ONCE. Used on the first run, and to upgrade older state files.
+// Visits newer than afterMs (when given) are alerted on exactly as in a normal run; older ones are only recorded.
+async function bootstrap(afterMs) {
+  const all = (await loadAll()).sort((a, b) => a.tsMs - b.tsMs);
+  if (all.length === 0) { console.log('no visits yet'); return; }
+  const places = new Map();
+  let sent = 0;
+  for (const v of all) {
+    if (afterMs !== null && v.tsMs > afterMs) sent += await check(v, places);
+    else addVisit(places, v);
+  }
+  const lastMs = all[all.length - 1].tsMs;
+  const state = toState(places, lastMs, all.filter((v) => v.tsMs >= lastMs - OVERLAP_MS).map((v) => v.name));
+  console.log(`bootstrap: ${all.length} visits -> ${places.size} distinct places; ${sent} alert(s); last ts ${state.lastTs}`);
+  if (!DRY) { save(state); try { fs.unlinkSync(LEGACY_FILE); } catch { /* none */ } }
 }
 
 const state = readJson(STATE_FILE);
 
-if (!state) {
-  // First run of v2: read the whole collection ONCE, build the list of distinct places,
-  // and (if there was v1 state) alert on anything newer than what v1 had already reported.
-  const all = (await loadAll()).sort((a, b) => a.tsMs - b.tsMs);
-  if (all.length === 0) { console.log('no visits yet'); process.exit(0); }
-  let legacyMs = null;
-  try { const s = fs.readFileSync(LEGACY_FILE, 'utf8').trim(); if (s) legacyMs = Date.parse(s); } catch { /* none */ }
-  const points = [], keys = new Set();
-  let sent = 0;
-  for (const v of all) {
-    if (legacyMs !== null && v.createMs > legacyMs) sent += await process_(v, points, keys);
-    else { const k = `${v.lat},${v.lon}`; if (!keys.has(k)) { keys.add(k); points.push([v.lat, v.lon]); } }
+if (!state || state.v !== 2) {
+  let afterMs = null;
+  if (state && state.lastTs) afterMs = Date.parse(state.lastTs); // v1 state: carry on from where it stopped
+  else {
+    try { const s = fs.readFileSync(LEGACY_FILE, 'utf8').trim(); if (s) afterMs = Date.parse(s); } catch { /* none */ }
   }
-  const lastMs = all[all.length - 1].tsMs;
-  const next = { lastTs: new Date(lastMs).toISOString(), points, recent: all.filter((v) => v.tsMs >= lastMs - OVERLAP_MS).map((v) => v.name) };
-  console.log(`bootstrap: ${all.length} visits -> ${points.length} distinct places; ${sent} alert(s); last ts ${next.lastTs}`);
-  if (!DRY) { writeState(next); try { fs.unlinkSync(LEGACY_FILE); } catch { /* none */ } }
+  await bootstrap(afterMs);
   process.exit(0);
 }
 
 const lastMs = Date.parse(state.lastTs);
 const fresh = (await loadSince(lastMs - OVERLAP_MS)).sort((a, b) => a.tsMs - b.tsMs);
 const seen = new Set(state.recent || []);
-const points = state.points.slice(), keys = new Set(points.map((p) => `${p[0]},${p[1]}`));
+const places = fromState(state);
 let sent = 0, handled = 0;
 for (const v of fresh) {
   if (seen.has(v.name)) continue;
-  sent += await process_(v, points, keys);
+  sent += await check(v, places);
   handled++;
 }
 const newLast = fresh.reduce((m, v) => Math.max(m, v.tsMs), lastMs);
-const next = { lastTs: new Date(newLast).toISOString(), points, recent: fresh.filter((v) => v.tsMs >= newLast - OVERLAP_MS).map((v) => v.name) };
+const next = toState(places, newLast, fresh.filter((v) => v.tsMs >= newLast - OVERLAP_MS).map((v) => v.name));
 console.log(`checked ${handled} new visit(s); ${sent} new-place alert(s)`);
-if (!DRY && JSON.stringify(next) !== JSON.stringify(state)) writeState(next);
+if (!DRY) save(next);

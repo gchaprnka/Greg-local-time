@@ -71,7 +71,7 @@ function setMode(mode){
   } else {
     map.removeLayer(pinLayer);
     if(!heatLayer){
-      heatLayer = L.heatLayer(points.map(p=>[p.lat,p.lon,0.6]), { radius:22, blur:28, maxZoom:6 });
+      heatLayer = L.heatLayer(points.map(p=>[p.lat,p.lon,Math.min(1, 0.4 + 0.2*Math.log2((p.n||1)+1))]), { radius:22, blur:28, maxZoom:6 });
     }
     heatLayer.addTo(map);
   }
@@ -90,34 +90,51 @@ function parseDoc(doc){
   };
 }
 
-async function loadVisits(){
-  if (FIREBASE_PROJECT_ID === 'YOUR_PROJECT_ID'){
-    document.getElementById('count').textContent = 'Firebase not configured yet';
-    document.getElementById('empty').style.display = 'block';
-    document.getElementById('empty').textContent = 'Set FIREBASE_PROJECT_ID / FIREBASE_API_KEY at the top of map.html.';
-    return;
-  }
-  try{
-    let pageToken = null;
-    const all = [];
-    do{
-      const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/visits?key=${FIREBASE_API_KEY}&pageSize=300` + (pageToken ? `&pageToken=${pageToken}` : '');
-      const resp = await fetch(url);
-      const data = await resp.json();
-      (data.documents || []).forEach(d => all.push(parseDoc(d)));
-      pageToken = data.nextPageToken || null;
-    } while(pageToken);
+// Preferred source: map-data.json, one small static file the GitHub Action keeps up to date (one entry per
+// distinct 0.1 degree place, with a visit count). It costs no Firestore reads however many people open the map.
+async function fetchStaticPoints(){
+  const resp = await fetch('/map-data.json', { cache: 'no-cache' });
+  if(!resp.ok) throw new Error('map-data.json HTTP ' + resp.status);
+  const data = await resp.json();
+  return (data.places || [])
+    .map(p => ({ lat: Number(p.lat), lon: Number(p.lon), city: p.city || '', n: Number(p.n) || 1 }))
+    .filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lon));
+}
 
-    points = all.filter(p => p.lat !== null && p.lon !== null);
-    document.getElementById('count').textContent = `${points.length} visit${points.length===1?'':'s'} logged`;
+// Fallback: read the visits straight from Firestore (the original method), used only if the static file is missing.
+async function fetchFirestorePoints(){
+  if (FIREBASE_PROJECT_ID === 'YOUR_PROJECT_ID') throw new Error('Firebase not configured');
+  let pageToken = null;
+  const all = [];
+  do{
+    const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/visits?key=${FIREBASE_API_KEY}&pageSize=300` + (pageToken ? `&pageToken=${pageToken}` : '');
+    const resp = await fetch(url);
+    const data = await resp.json();
+    (data.documents || []).forEach(d => all.push(parseDoc(d)));
+    pageToken = data.nextPageToken || null;
+  } while(pageToken);
+  return all.filter(p => p.lat !== null && p.lon !== null).map(p => ({ ...p, n: 1 }));
+}
+
+async function loadVisits(){
+  try{
+    try{
+      points = await fetchStaticPoints();
+    }catch(e){
+      console.warn('Static map data unavailable, falling back to Firestore:', e);
+      points = await fetchFirestorePoints();
+    }
+    const total = points.reduce((t, p) => t + p.n, 0);
+    document.getElementById('count').textContent = `${total} visit${total===1?'':'s'} logged`;
 
     if(points.length === 0){
       document.getElementById('empty').style.display = 'block';
     } else {
       points.forEach(p=>{
+        const label = p.city || `${p.lat.toFixed(1)}, ${p.lon.toFixed(1)}`;
         L.circleMarker([p.lat, p.lon], {
           radius:6, color:'#F4B860', fillColor:'#E8734A', fillOpacity:0.85, weight:1.5,
-        }).bindPopup(p.city || `${p.lat.toFixed(1)}, ${p.lon.toFixed(1)}`).addTo(pinLayer);
+        }).bindPopup(p.n > 1 ? `${label} · ${p.n} visits` : label).addTo(pinLayer);
       });
       const bounds = L.latLngBounds(points.map(p=>[p.lat,p.lon]));
       map.fitBounds(bounds.pad(0.3));
