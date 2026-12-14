@@ -23,6 +23,7 @@ const STATE_FILE = process.env.STATE_FILE || '.state/state.json';
 const MAP_FILE = process.env.MAP_FILE || 'map-data.json';
 const LEGACY_FILE = process.env.LEGACY_STATE_FILE || '.state/last-visit.txt'; // v1 state, read once to migrate
 const MAP_URL = 'https://greglocaltime.com/map.html';
+const GEO_UA = 'GLT new-place alert (https://greglocaltime.com; greglocaltime@gmail.com)'; // Nominatim requires an identifying User-Agent
 const BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
 
 const args = process.argv.slice(2);
@@ -108,16 +109,49 @@ function writeIfChanged(file, obj) {
   return true;
 }
 
+// Reverse geocode via OpenStreetMap Nominatim (free, no key; usage policy: <=1 request/s, identifying User-Agent).
+// Check-ins are rounded to 0.1 deg, so ask for city-level detail (zoom 10). Returns '' on any failure.
+let lastGeoMs = 0;
+async function placeName(lat, lon) {
+  if (process.env.NO_GEOCODE) return '';
+  const wait = lastGeoMs + 1100 - Date.now();
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastGeoMs = Date.now();
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=10&accept-language=en`;
+    const resp = await fetch(url, { headers: { 'User-Agent': GEO_UA }, signal: AbortSignal.timeout(10000) });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return formatAddress((await resp.json()).address);
+  } catch (e) {
+    console.log(`reverse geocode failed for ${lat},${lon}: ${e.message}`);
+    return '';
+  }
+}
+function formatAddress(a) {
+  if (!a) return ''; // e.g. open ocean
+  const local = a.city || a.town || a.village || a.hamlet || a.municipality || a.suburb || a.county || '';
+  const region = a.state || a.region || a.province || '';
+  const country = a.country_code === 'us' ? '' : (a.country || '');
+  const parts = [];
+  for (const x of [local, region, country]) if (x && !parts.includes(x)) parts.push(x);
+  return parts.join(', ');
+}
+
 async function notify(v, nearestMiles) {
-  const place = v.city || `${v.lat.toFixed(1)}, ${v.lon.toFixed(1)}`;
+  const coords = `${v.lat.toFixed(1)}, ${v.lon.toFixed(1)}`;
+  const place = v.city ? `${v.city} (${coords})` : coords;
   const detail = nearestMiles === null
     ? 'first check-in ever'
     : `${Math.round(nearestMiles)} mi from the nearest earlier check-in`;
-  const body = `${place} (${detail})`;
-  if (DRY || !TOPIC) { console.log(`[dry] would notify: ${body}`); return; }
+  const body = `${place}\n${detail}`;
+  const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${v.lat},${v.lon}`;
+  if (DRY || !TOPIC) { console.log(`[dry] would notify: ${body.replace('\n', ' | ')} | ${mapsUrl}`); return; }
   const resp = await fetch(`https://ntfy.sh/${encodeURIComponent(TOPIC)}`, {
     method: 'POST',
-    headers: { Title: 'New GLT place', Tags: 'world_map', Click: MAP_URL },
+    headers: {
+      Title: 'New GLT place', Tags: 'world_map', Click: MAP_URL,
+      Actions: `view, Google Maps, ${mapsUrl}; view, GLT map, ${MAP_URL}`,
+    },
     body,
   });
   if (!resp.ok) throw new Error(`ntfy ${resp.status}: ${await resp.text()}`);
@@ -141,7 +175,11 @@ async function check(v, places) {
     if (nearest === null || d < nearest) nearest = d;
   }
   let sent = 0;
-  if (nearest === null || nearest > THRESHOLD_MILES) { await notify(v, nearest); sent = 1; }
+  if (nearest === null || nearest > THRESHOLD_MILES) {
+    if (!v.city) v.city = await placeName(v.lat, v.lon); // also saved into map-data.json for the map's popups
+    await notify(v, nearest);
+    sent = 1;
+  }
   addVisit(places, v);
   return sent;
 }
