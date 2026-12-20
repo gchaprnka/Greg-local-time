@@ -144,16 +144,21 @@ async function notify(v, nearestMiles) {
     ? 'first check-in ever'
     : `${Math.round(nearestMiles)} mi from the nearest earlier check-in`;
   const body = `${place}\n${detail}`;
-  const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${v.lat},${v.lon}`;
+  const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${v.lat}%2C${v.lon}`; // %2C, not a comma: ntfy's Actions header splits on commas
   if (DRY || !TOPIC) { console.log(`[dry] would notify: ${body.replace('\n', ' | ')} | ${mapsUrl}`); return; }
-  const resp = await fetch(`https://ntfy.sh/${encodeURIComponent(TOPIC)}`, {
+  const send = (withButtons) => fetch(`https://ntfy.sh/${encodeURIComponent(TOPIC)}`, {
     method: 'POST',
     headers: {
       Title: 'New GLT place', Tags: 'world_map', Click: MAP_URL,
-      Actions: `view, Google Maps, ${mapsUrl}; view, GLT map, ${MAP_URL}`,
+      ...(withButtons ? { Actions: `view, Google Maps, ${mapsUrl}; view, GLT map, ${MAP_URL}` } : {}),
     },
     body,
   });
+  let resp = await send(true);
+  if (resp.status === 400) { // a bad Actions header shouldn't block the alert: resend without buttons
+    console.log(`ntfy rejected buttons: ${await resp.text()}`);
+    resp = await send(false);
+  }
   if (!resp.ok) throw new Error(`ntfy ${resp.status}: ${await resp.text()}`);
   console.log(`notified: ${body}`);
 }
